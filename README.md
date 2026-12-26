@@ -168,3 +168,20 @@ Kafka TLS is configured using the following environment variables:
 - `KAFKA_TLS_SKIP_VERIFY`: disables server certificate and hostname verification when `true`. This is unsafe and should only be used for temporary diagnostics.
 
 TLS connections require TLS 1.2 or newer. Server certificate verification is enabled by default. Existing Kafka topic URL options remain supported; for example, `kafka://my-topic?key_name=action` uses the `action` message metadata value as the Kafka record key.
+
+Kafka SASL authentication is configured using the following environment variables:
+
+- `KAFKA_SASL_MECHANISM`: the SASL mechanism, one of `plain`, `scram-sha-256` or `scram-sha-512` (case-insensitive). SASL is disabled if none of the SASL variables is set.
+- `KAFKA_SASL_USERNAME`: the SASL user name.
+- `KAFKA_SASL_PASSWORD`: the SASL password. The user name and the password must be configured together.
+
+The `plain` mechanism sends the password as is, so it is only accepted together with `KAFKA_TLS_ENABLE`. The SCRAM mechanisms are also accepted without TLS, but a warning is logged because the events are then sent unencrypted. SASL requires Kafka 1.0 or newer. For example, to connect to a cluster that requires TLS and SCRAM-SHA-512:
+
+```shell
+KAFKA_BROKERS=kafka-1:9093,kafka-2:9093
+KAFKA_TLS_ENABLE=true
+KAFKA_TLS_CA=/etc/kafka/ca.crt
+KAFKA_SASL_MECHANISM=scram-sha-512
+KAFKA_SASL_USERNAME=sftpgo
+KAFKA_SASL_PASSWORD=secret
+```

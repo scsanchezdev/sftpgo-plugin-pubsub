@@ -26,8 +26,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/IBM/sarama"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
+	"github.com/xdg-go/scram"
 	"gocloud.dev/pubsub"
 	_ "gocloud.dev/pubsub/awssnssqs"
 	_ "gocloud.dev/pubsub/azuresb"
@@ -259,6 +261,17 @@ const (
 	kafkaTLSCertEnv       = "KAFKA_TLS_CERT"
 	kafkaTLSKeyEnv        = "KAFKA_TLS_KEY"
 	kafkaTLSSkipVerifyEnv = "KAFKA_TLS_SKIP_VERIFY"
+
+	kafkaSASLMechanismEnv = "KAFKA_SASL_MECHANISM"
+	kafkaSASLUsernameEnv  = "KAFKA_SASL_USERNAME"
+	kafkaSASLPasswordEnv  = "KAFKA_SASL_PASSWORD"
+)
+
+// Supported SASL mechanisms, as accepted by KAFKA_SASL_MECHANISM.
+const (
+	saslMechanismPlain       = "plain"
+	saslMechanismSCRAMSHA256 = "scram-sha-256"
+	saslMechanismSCRAMSHA512 = "scram-sha-512"
 )
 
 // isKafkaURL reports whether topicURL uses the Kafka URL scheme.
@@ -357,6 +370,89 @@ func createKafkaTLSConfig() (*tls.Config, error) {
 	return tlsConfig, nil
 }
 
+// xdgSCRAMClient adapts github.com/xdg-go/scram to sarama.SCRAMClient.
+type xdgSCRAMClient struct {
+	*scram.Client
+	*scram.ClientConversation
+	scram.HashGeneratorFcn
+}
+
+// Begin starts a new SCRAM conversation.
+func (x *xdgSCRAMClient) Begin(userName, password, authzID string) error {
+	client, err := x.HashGeneratorFcn.NewClient(userName, password, authzID)
+	if err != nil {
+		return err
+	}
+	x.Client = client
+	x.ClientConversation = client.NewConversation()
+	return nil
+}
+
+// Step advances the SCRAM conversation.
+func (x *xdgSCRAMClient) Step(challenge string) (string, error) {
+	return x.ClientConversation.Step(challenge)
+}
+
+// Done reports whether the SCRAM conversation is complete.
+func (x *xdgSCRAMClient) Done() bool {
+	return x.ClientConversation.Done()
+}
+
+// configureKafkaSASL adds SASL authentication to config when it is requested
+// by the environment variables. It returns the mechanism in use, or an empty
+// string if SASL is not configured. The password is never included in errors.
+func configureKafkaSASL(config *sarama.Config, tlsEnabled bool) (string, error) {
+	mechanism := strings.ToLower(strings.TrimSpace(os.Getenv(kafkaSASLMechanismEnv)))
+	username := strings.TrimSpace(os.Getenv(kafkaSASLUsernameEnv))
+	password := os.Getenv(kafkaSASLPasswordEnv)
+
+	if mechanism == "" && username == "" && password == "" {
+		return "", nil
+	}
+	if mechanism == "" {
+		return "", fmt.Errorf("%s is required when %s or %s is set", kafkaSASLMechanismEnv,
+			kafkaSASLUsernameEnv, kafkaSASLPasswordEnv)
+	}
+	if username == "" || password == "" {
+		return "", fmt.Errorf("%s and %s must be configured together", kafkaSASLUsernameEnv, kafkaSASLPasswordEnv)
+	}
+
+	switch mechanism {
+	case saslMechanismPlain:
+		// PLAIN sends the password as is: only allow it inside a TLS connection.
+		if !tlsEnabled {
+			return "", fmt.Errorf("%s=%s requires TLS, set %s", kafkaSASLMechanismEnv, saslMechanismPlain,
+				kafkaTLSEnableEnv)
+		}
+		config.Net.SASL.Mechanism = sarama.SASLTypePlaintext
+	case saslMechanismSCRAMSHA256:
+		config.Net.SASL.Mechanism = sarama.SASLTypeSCRAMSHA256
+		config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient {
+			return &xdgSCRAMClient{HashGeneratorFcn: scram.SHA256}
+		}
+	case saslMechanismSCRAMSHA512:
+		config.Net.SASL.Mechanism = sarama.SASLTypeSCRAMSHA512
+		config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient {
+			return &xdgSCRAMClient{HashGeneratorFcn: scram.SHA512}
+		}
+	default:
+		return "", fmt.Errorf("%s must be one of %q, %q or %q", kafkaSASLMechanismEnv, saslMechanismPlain,
+			saslMechanismSCRAMSHA256, saslMechanismSCRAMSHA512)
+	}
+
+	config.Net.SASL.Enable = true
+	config.Net.SASL.User = username
+	config.Net.SASL.Password = password
+	// SASL authentication needs Kafka 1.0 or newer (SaslAuthenticate).
+	if !config.Version.IsAtLeast(sarama.V1_0_0_0) {
+		config.Version = sarama.V1_0_0_0
+	}
+	if !tlsEnabled {
+		appLogger.Warn("Kafka SASL is enabled without TLS: credentials and events are not encrypted")
+	}
+	return mechanism, nil
+}
+
 // kafkaURLOpener creates a Go CDK Kafka URL opener using the standard URL
 // semantics and a Sarama configuration extended with optional TLS.
 func kafkaURLOpener() (*kafkapubsub.URLOpener, bool, error) {
@@ -383,6 +479,10 @@ func kafkaURLOpener() (*kafkapubsub.URLOpener, bool, error) {
 		}
 	}
 
+	if _, err := configureKafkaSASL(config, tlsEnabled); err != nil {
+		return nil, false, fmt.Errorf("configure Kafka SASL: %w", err)
+	}
+
 	return &kafkapubsub.URLOpener{Brokers: brokers, Config: config}, tlsEnabled, nil
 }
 
@@ -392,6 +492,8 @@ func kafkaURLOpener() (*kafkapubsub.URLOpener, bool, error) {
 //   - KAFKA_BROKERS: comma-separated list of broker addresses (required)
 //   - KAFKA_TLS_ENABLE: set to "true" to enable TLS
 //   - KAFKA_TLS_CA, KAFKA_TLS_CERT, KAFKA_TLS_KEY: TLS certificate paths
+//   - KAFKA_SASL_MECHANISM, KAFKA_SASL_USERNAME, KAFKA_SASL_PASSWORD: SASL
+//     authentication (plain, scram-sha-256 or scram-sha-512)
 func openKafkaTopic(ctx context.Context, topicURL string) (*pubsub.Topic, error) {
 	u, err := url.Parse(topicURL)
 	if err != nil {
@@ -409,7 +511,7 @@ func openKafkaTopic(ctx context.Context, topicURL string) (*pubsub.Topic, error)
 		return nil, err
 	}
 	appLogger.Info("configuring Kafka connection", "brokers", opener.Brokers, "topic", u.Host+u.Path,
-		"tls", tlsEnabled)
+		"tls", tlsEnabled, "sasl", opener.Config.Net.SASL.Enable)
 
 	topic, err := opener.OpenTopicURL(ctx, u)
 	if err != nil {
